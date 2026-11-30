@@ -1,7 +1,7 @@
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from openai import OpenAI, OpenAIError
 
@@ -11,6 +11,15 @@ class Technique:
     name: str
     risk: str
     action: str
+
+
+@dataclass(frozen=True)
+class Assessment:
+    techniques: list[Technique]
+    vectors: list[str]
+    evidence: list[str]
+    disclosed: bool
+    source: str
 
 
 TECHNIQUES = {
@@ -47,54 +56,127 @@ TECHNIQUES = {
 }
 
 
-def url_signals(url: str) -> tuple[bool, bool]:
+def _http_target(value: str) -> SplitResult | None:
     try:
-        target = urlsplit(url if "://" in url or url.startswith("//") else f"//{url}")
+        target = urlsplit(value if "://" in value or value.startswith("//") else f"//{value}")
         host = (target.hostname or "").rstrip(".")
-        if not host or target.scheme not in ("", "http", "https"):
-            return False, False
-        masked = (
-            target.username is not None
-            or host in {"bit.ly", "tinyurl.com", "t.co", "clck.ru", "is.gd"}
-            or any(label.startswith("xn--") for label in host.split("."))
-        )
+        if target.scheme in ("", "http", "https") and host and not re.search(r"\s", host):
+            if "." in host or ":" in host or host == "localhost":
+                return target
     except ValueError:
-        return False, False
+        pass
+    return None
 
+
+def _address_signals(target: SplitResult) -> tuple[str, bool, bool]:
+    host = target.hostname.rstrip(".")
+    note = ""
+    masked = False
+    if target.username is not None:
+        masked = True
+        note = "В адресе указано имя пользователя перед основным доменом."
+    elif host in {"bit.ly", "tinyurl.com", "t.co", "clck.ru", "is.gd"}:
+        masked = True
+        note = "В адресе используется сервис сокращения ссылок."
+    elif any(label.startswith("xn--") for label in host.split(".")):
+        note = "Домен записан в кодировке Punycode, которая применяется в том числе для кириллицы."
     sign_in_path = re.search(
         r"(?:^|[/_.-])(?:log[-_]?in|sign[-_]?in|verify|password)(?:[/_.-]|$)",
         unquote(target.path).lower(),
     )
     sign_in_host = re.search(r"(?:^|[-.])(?:login|signin|verify|secure)(?:[-.]|$)", host)
-    return masked, bool(sign_in_path and (masked or sign_in_host or target.scheme == "http"))
+    sign_in = bool(sign_in_path and (masked or sign_in_host or target.scheme == "http"))
+    return note, masked, sign_in
+
+
+def url_signals(url: str) -> tuple[bool, bool]:
+    target = _http_target(url)
+    if not target:
+        return False, False
+    _, masked, sign_in = _address_signals(target)
+    return masked, sign_in
+
+
+def _local_analysis(email: str, url: str) -> tuple[list[str], list[str], list[str], bool]:
+    link_pattern = r"https?://[^\s<>\"'«»]+"
+    body = re.sub(link_pattern, " ", email.casefold()).replace("ё", "е")
+    links = re.findall(link_pattern, email, re.IGNORECASE)
+    targets = [_http_target(link.strip().rstrip(".,;!?)}")) for link in [url, *links] if link]
+    addresses = [_address_signals(target) for target in targets if target]
+    masked = any(mask for _, mask, _ in addresses)
+    sign_in = any(login for _, _, login in addresses)
+
+    account_request = re.search(
+        r"(?<!не )(?<!not )(?<!never )\b(?:"
+        r"(?:введите|сообщите|укажите|подтвердите)\s+(?:ваш\w*\s+)?"
+        r"(?:парол\w*|аккаунт|код\s+(?:входа|подтверждения))"
+        r"|повторно войдите|enter (?:your )?password|verify (?:your )?account)\b",
+        body,
+    )
+    disclosure_pattern = (
+        r"(?<!не )\b(?:ввел[аи]?|передал[аи]?|сообщил[аи]?)\s+(?:свой\s+)?"
+        r"(?:пароль|(?:одноразовый\s+)?код(?:\s+(?:входа|подтверждения))?)\b"
+        r"[^.!?\n]{0,80}\b(?:поддельн|фишингов|посторонн|мошенник)"
+    )
+    # Условная инструкция «если ввели пароль…» не описывает случившееся.
+    disclosed = any(
+        re.search(disclosure_pattern, sentence)
+        for sentence in re.split(r"[.!?\n]", body)
+        if not re.search(r"\bесли\b", sentence)
+    )
+    qr = re.search(r"\b(?:qr|qrcode|куар|quishing)\b", body)
+    svg = re.search(r"\.svgz?\b|\bsvg[-\s]+вложен", body)
+    reply = re.search(r"(?m)^(?:(?:subject|тема):[ \t]*)?(?:re|ответ):|original message", body)
+    payment_request = re.search(
+        r"\b(?:нов\w*\s+реквизит|реквизит\w*\s+измен|смен\w*\s+реквизит|new bank details)", body
+    )
+    proxy_incident = re.search(
+        r"(?<!не )\b(?:обнаружен\w*|зафиксирован\w*|выявлен\w*|подтвержден\w*)\s+"
+        r"(?:перехват\s+(?:активной\s+)?сесси\w*|(?:обратн\w*\s+прокси|aitm)\b)"
+        r"|\b(?:aitm|reverse proxy) (?:detected|confirmed)\b",
+        body,
+    )
+    sensitive = account_request or disclosed or payment_request or masked or sign_in
+    matches = {
+        "svg_attachment": svg and sensitive,
+        "qr_phishing": qr and sensitive,
+        "thread_hijacking": reply and (payment_request or account_request),
+        "reverse_proxy": proxy_incident,
+        "credential_phishing": account_request or disclosed or sign_in,
+        "masked_url": masked,
+    }
+    vectors = []
+    evidence = []
+    for present, vector, note in (
+        (qr, "QR-код", "В тексте упомянут QR-код."),
+        (addresses, "Ссылка", "Указан веб-адрес."),
+        (svg, "SVG-вложение", "В тексте упомянут файл в формате SVG."),
+        (reply, "Ветка переписки", "В тексте есть отметка ответа или пересланной переписки."),
+    ):
+        if present:
+            vectors.append(vector)
+            evidence.append(note)
+    for present, note in (
+        (account_request, "Есть просьба ввести данные для входа или подтвердить аккаунт."),
+        (disclosed, "В сообщении описан ввод или передача данных на подозрительной странице либо постороннему."),
+        (payment_request, "В тексте говорится об изменении платёжных реквизитов."),
+        (proxy_incident, "В сообщении прямо указано обнаружение перехвата сессии или обратного прокси."),
+        (sign_in, "Путь входа сочетается с дополнительным признаком в адресе."),
+    ):
+        if present:
+            evidence.append(note)
+    evidence.extend(dict.fromkeys(note for note, _, _ in addresses if note))
+    return [key for key, match in matches.items() if match], vectors, evidence, disclosed
+
+
+def inspect_delivery(email: str, url: str) -> tuple[list[str], list[str]]:
+    _, vectors, evidence, _ = _local_analysis(email, url)
+    return vectors, evidence
 
 
 def classify_locally(email: str, url: str) -> list[str]:
-    body = email.casefold()
-    links = re.findall(r"https?://[^\s<>\"']+", email, re.IGNORECASE)
-    signals = [url_signals(link) for link in [url, *links] if link]
-    account_request = re.search(
-        r"(?:введите|сообщите|укажите|подтвердите)\s+(?:ваш\w*\s+)?"
-        r"(?:парол\w*|аккаунт|код\s+(?:входа|подтверждения))"
-        r"|повторно войдите|enter (?:your )?password|verify (?:your )?account",
-        body,
-    )
-    reply = re.search(r"(?m)^(?:(?:subject|тема):\s*)?(?:re|ответ):|original message", body)
-    payment_request = re.search(r"реквизит|переведите|оплатите|payment|bank details", body)
-
-    matches = {
-        "svg_attachment": re.search(r"\.svgz?\b|svg[-\s]+вложен", f"{body}\n{url.lower()}"),
-        "qr_phishing": re.search(r"\bqr\b|\bqrcode\b|\bкуар\b|quishing", body),
-        "thread_hijacking": re.search(r"подмен\w*\s+переписки|thread hijacking", body)
-        or (reply and (payment_request or account_request)),
-        "reverse_proxy": re.search(
-            r"\baitm\b|reverse proxy|обратн\w*\s+прокси|перехват\w*\s+(?:активной\s+)?сесси\w*",
-            body,
-        ),
-        "credential_phishing": account_request or any(sign_in for _, sign_in in signals),
-        "masked_url": any(masked for masked, _ in signals),
-    }
-    return [key for key, match in matches.items() if match]
+    keys, _, _, _ = _local_analysis(email, url)
+    return keys
 
 
 def classify_with_gpt(email: str, url: str, api_key: str) -> list[str]:
@@ -133,12 +215,22 @@ def classify_with_gpt(email: str, url: str, api_key: str) -> list[str]:
     return [key for key in TECHNIQUES if key in keys]
 
 
-def analyze(email: str, url: str, api_key: str = "") -> tuple[list[Technique], str]:
+def analyze_message(email: str, url: str, api_key: str = "") -> Assessment:
+    keys, vectors, evidence, disclosed = _local_analysis(email, url)
     source = "Локальный анализ"
     if api_key:
         try:
             keys = classify_with_gpt(email, url, api_key)
-            return [TECHNIQUES[key] for key in keys], "Анализ GPT"
+            source = "Внешний анализ"
         except (OpenAIError, ValueError):
-            source = "GPT недоступен. Выполнен локальный анализ."
-    return [TECHNIQUES[key] for key in classify_locally(email, url)], source
+            source = "Внешний сервис недоступен. Выполнен локальный анализ."
+    return Assessment([TECHNIQUES[key] for key in keys], vectors, evidence, disclosed, source)
+
+
+def analyze(email: str, url: str, api_key: str = "") -> tuple[list[Technique], str]:
+    result = analyze_message(email, url, api_key)
+    legacy_sources = {
+        "Внешний анализ": "Анализ GPT",
+        "Внешний сервис недоступен. Выполнен локальный анализ.": "GPT недоступен. Выполнен локальный анализ.",
+    }
+    return result.techniques, legacy_sources.get(result.source, result.source)
